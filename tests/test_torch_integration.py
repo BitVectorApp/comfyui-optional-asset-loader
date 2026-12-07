@@ -53,3 +53,9 @@ def test_mock_torch_conversions(monkeypatch):
     assert isinstance(img, FakeTensor)
     assert img.shape == (2, 16, 32, 3)
     assert np.all(img.arr == 1.0)
+
+    audio = utils.create_blank_audio(duration=0.5, sample_rate=16000, channels=2)
+    assert audio["sample_rate"] == 16000
+    assert isinstance(audio["waveform"], FakeTensor)
+    assert audio["waveform"].shape == (1, 2, 8000)
+    assert np.all(audio["waveform"].arr == 0.0)

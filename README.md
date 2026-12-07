@@ -100,7 +100,33 @@ Loads video frames and audio if available; otherwise returns `None` safely.
 
 ---
 
-### 3. `Optional Dimension Filter` (`OptionalDimensionFilter`)
+### 3. `Load Audio (Optional / Fallback)` (`LoadAudioOptional`)
+Loads an audio file if available; otherwise returns `None` (or a silent `AUDIO` tensor) safely.
+
+* **Category:** `optional_loaders`
+* **Inputs:**
+  * `audio_path` (`STRING`): Audio filename (auto-checked in ComfyUI's `input/` folder), relative path (`input/foo.wav`), absolute path, or empty string.
+  * `fallback_patterns` (`STRING`, default: `"blank_start.wav, blank_start.mp3, none, null, empty, undefined"`): Comma-separated list of strings or wildcard patterns to treat as "no asset provided".
+  * `missing_behavior` (`COMBO`: `["Return None", "Return Blank Tensor", "Raise Error"]`):
+    * `Return None` (default): Outputs Python `None` on the `AUDIO` port.
+    * `Return Blank Tensor`: Outputs a silent ComfyUI `AUDIO` dictionary (`{"waveform": zeros([1, blank_channels, samples]), "sample_rate": default_sample_rate}`).
+    * `Raise Error`: Re-raises `FileNotFoundError` / decode error if strict validation is desired.
+  * `start_time` (`FLOAT`, default: `0.0`): Start offset in seconds (`0.0` = from beginning).
+  * `max_duration` (`FLOAT`, default: `0.0`): Maximum duration in seconds to load (`0.0` = full audio).
+  * `trim_last_seconds` (`FLOAT`, default: `0.0`): Keep only the last X seconds (`0.0` = disabled).
+  * `blank_duration` (`FLOAT`, default: `1.0`): Duration in seconds for silent fallback audio.
+  * `blank_channels` (`INT`, default: `2`): Number of audio channels for silent fallback audio (`1` = mono, `2` = stereo).
+  * `default_sample_rate` (`INT`, default: `44100`): Fallback sample rate returned when blank or missing to prevent division by zero in downstream nodes.
+* **Outputs:**
+  * `AUDIO` (`AUDIO`): Audio dictionary `{"waveform": [1, C, T], "sample_rate": int}` or `None`.
+  * `has_audio` (`BOOLEAN`): `True` if valid audio loaded, `False` otherwise.
+  * `sample_rate` (`INT`): Sample rate in Hz (or `default_sample_rate`).
+  * `duration` (`FLOAT`): Duration in seconds.
+  * `resolved_path` (`STRING`): Absolute file path on disk, or `""`.
+
+---
+
+### 4. `Optional Dimension Filter` (`OptionalDimensionFilter`)
 Drop-in replacement for existing workflows using the dimension comparison trick (`GetImageSize` -> check width `> 91` -> `ComfySwitchNode`).
 
 * **Category:** `optional_loaders`
@@ -117,7 +143,7 @@ Drop-in replacement for existing workflows using the dimension comparison trick 
 
 ---
 
-### 4. `Optional Image Gate` (`OptionalImageGate`)
+### 5. `Optional Image Gate` (`OptionalImageGate`)
 Passes an existing image and mask through if `is_active` is True; otherwise drops them to `None` (or blank).
 
 * **Inputs:** `is_active` (`BOOLEAN`), `image` (`IMAGE`, optional), `mask` (`MASK`, optional), `fallback_behavior`.
@@ -125,7 +151,7 @@ Passes an existing image and mask through if `is_active` is True; otherwise drop
 
 ---
 
-### 5. `Optional Video Gate` (`OptionalVideoGate`)
+### 6. `Optional Video Gate` (`OptionalVideoGate`)
 Passes video frames (`IMAGE`) and `AUDIO` through if `is_active` is True; otherwise drops them to `None` (or blank).
 
 * **Inputs:** `is_active` (`BOOLEAN`), `video_frames` (`IMAGE`, optional), `audio` (`AUDIO`, optional), `fallback_behavior`.
@@ -133,14 +159,22 @@ Passes video frames (`IMAGE`) and `AUDIO` through if `is_active` is True; otherw
 
 ---
 
-### 6. `Nullable Constant (None)` (`NullableConstant`)
+### 7. `Optional Audio Gate` (`OptionalAudioGate`)
+Passes `AUDIO` through if `is_active` is True; otherwise drops it to `None` (or a silent `AUDIO` tensor).
+
+* **Inputs:** `is_active` (`BOOLEAN`), `audio` (`AUDIO`, optional), `fallback_behavior`, `blank_duration`, `blank_channels`, `default_sample_rate`.
+* **Outputs:** `AUDIO`, `has_audio` (`BOOLEAN`).
+
+---
+
+### 8. `Nullable Constant (None)` (`NullableConstant`)
 Outputs a pure Python `None` value for wildcard `*` connections. Completely replaces the trick of using an unconnected slot from an empty `Context (rgthree)` node.
 
 * **Outputs:** `none_value` (`*` = `None`).
 
 ---
 
-### 7. `Boolean Logic` (`BooleanLogic`)
+### 9. `Boolean Logic` (`BooleanLogic`)
 Performs boolean logic (`AND`, `OR`, `XOR`, `NOT_A`) on two inputs. Ideal for combining workflow triggers (e.g. `has_video AND should_combine`).
 
 * **Inputs:** `operation` (`COMBO`), `a` (`BOOLEAN`), `b` (`BOOLEAN`).
@@ -172,11 +206,13 @@ git clone https://github.com/BitVectorApp/comfyui-optional-asset-loader.git
 ### Dependencies
 All required dependencies (`torch`, `numpy`, `pillow`) are already included in any standard ComfyUI environment.
 
-Optional for video loading:
+Optional for video and compressed audio (MP3, FLAC, OGG, M4A) loading (WAV is supported out of the box):
 ```bash
 pip install av
-# or
+# or for video:
 pip install opencv-python
+# or for audio:
+pip install torchaudio soundfile
 ```
 
 ---

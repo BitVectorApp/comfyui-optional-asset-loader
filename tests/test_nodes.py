@@ -2,15 +2,18 @@
 
 import os
 import tempfile
+import wave
 import numpy as np
 import pytest
 from PIL import Image
 
 from nodes import (
     BooleanLogic,
+    LoadAudioOptional,
     LoadImageOptional,
     LoadVideoOptional,
     NullableConstant,
+    OptionalAudioGate,
     OptionalDimensionFilter,
     OptionalImageGate,
     OptionalVideoGate,
@@ -121,6 +124,132 @@ def test_load_video_optional_fallback():
     assert frames.shape == (48, 64, 128, 3)
 
 
+def test_load_audio_optional_fallback_none():
+    node = LoadAudioOptional()
+    # Empty string
+    audio, has_audio, sr, duration, path = node.load(audio_path="", missing_behavior="Return None")
+    assert audio is None
+    assert has_audio is False
+    assert sr == 44100
+    assert duration == 0.0
+    assert path == ""
+
+    # Fallback strings
+    for fallback in ("blank_start.wav", "blank_start.mp3", "none", "does_not_exist.wav"):
+        audio, has_audio, sr, duration, path = node.load(
+            audio_path=fallback, missing_behavior="Return None", default_sample_rate=48000
+        )
+        assert audio is None
+        assert has_audio is False
+        assert sr == 48000
+        assert duration == 0.0
+        assert path == ""
+
+
+def test_load_audio_optional_fallback_blank_tensor():
+    node = LoadAudioOptional()
+    audio, has_audio, sr, duration, path = node.load(
+        audio_path="blank_start.wav",
+        missing_behavior="Return Blank Tensor",
+        blank_duration=2.0,
+        blank_channels=2,
+        default_sample_rate=24000,
+    )
+    assert audio is not None
+    assert has_audio is False
+    assert sr == 24000
+    assert audio["sample_rate"] == 24000
+    assert np.isclose(duration, 2.0)
+    assert audio["waveform"].shape == (1, 2, 48000)
+    assert np.all(np.array(audio["waveform"]) == 0.0)
+    assert path == ""
+
+
+def test_load_audio_optional_raise_error():
+    node = LoadAudioOptional()
+    with pytest.raises(FileNotFoundError):
+        node.load(audio_path="blank_start.wav", missing_behavior="Raise Error")
+
+    with pytest.raises(FileNotFoundError):
+        node.load(audio_path="missing_audio.wav", missing_behavior="Raise Error")
+
+
+def test_load_audio_optional_valid_file():
+    node = LoadAudioOptional()
+    sr = 16000
+    # 1.5 seconds stereo WAV
+    samples = np.zeros((int(sr * 1.5), 2), dtype="<i2")
+    samples[:, 0] = 8192
+    samples[:, 1] = -8192
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        with wave.open(tmp_path, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(samples.tobytes())
+
+        audio, has_audio, out_sr, duration, path = node.load(audio_path=tmp_path)
+        assert audio is not None
+        assert has_audio is True
+        assert out_sr == sr
+        assert audio["sample_rate"] == sr
+        assert np.isclose(duration, 1.5)
+        assert path == os.path.abspath(tmp_path)
+        assert audio["waveform"].shape == (1, 2, 24000)
+
+        # With trimming
+        audio_trimmed, has_audio_t, _, dur_t, _ = node.load(
+            audio_path=tmp_path, start_time=0.25, max_duration=0.5
+        )
+        assert has_audio_t is True
+        assert np.isclose(dur_t, 0.5)
+        assert audio_trimmed["waveform"].shape == (1, 2, 8000)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def test_load_audio_optional_corrupt_file_fallback():
+    node = LoadAudioOptional()
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(b"corrupt audio bytes")
+        tmp_path = tmp.name
+
+    try:
+        # Return None safely on decode failure
+        audio, has_audio, sr, duration, path = node.load(
+            audio_path=tmp_path, missing_behavior="Return None"
+        )
+        assert audio is None
+        assert has_audio is False
+        assert sr == 44100
+        assert duration == 0.0
+        assert path == ""
+
+        # Raise Error re-raises decode exception
+        with pytest.raises(RuntimeError):
+            node.load(audio_path=tmp_path, missing_behavior="Raise Error")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def test_node_mappings_include_load_audio_optional():
+    from __init__ import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+
+    assert "LoadAudioOptional" in NODE_CLASS_MAPPINGS
+    assert NODE_CLASS_MAPPINGS["LoadAudioOptional"] is LoadAudioOptional
+    assert "LoadAudioOptional" in NODE_DISPLAY_NAME_MAPPINGS
+
+    assert "OptionalAudioGate" in NODE_CLASS_MAPPINGS
+    assert NODE_CLASS_MAPPINGS["OptionalAudioGate"] is OptionalAudioGate
+    assert "OptionalAudioGate" in NODE_DISPLAY_NAME_MAPPINGS
+
+
 def test_optional_dimension_filter():
     node = OptionalDimensionFilter()
 
@@ -227,6 +356,46 @@ def test_optional_video_gate():
     assert vid is None
     assert aud is None
     assert has_video is False
+
+
+def test_optional_audio_gate():
+    node = OptionalAudioGate()
+    sample_audio = {
+        "waveform": np.zeros((1, 2, 16000), dtype=np.float32),
+        "sample_rate": 16000,
+    }
+
+    # Active with audio
+    aud, has_audio = node.gate(is_active=True, audio=sample_audio)
+    assert aud is sample_audio
+    assert has_audio is True
+
+    # Active with None audio -> falls back
+    aud, has_audio = node.gate(is_active=True, fallback_behavior="Return None", audio=None)
+    assert aud is None
+    assert has_audio is False
+
+    # Inactive - Return None
+    aud, has_audio = node.gate(
+        is_active=False, fallback_behavior="Return None", audio=sample_audio
+    )
+    assert aud is None
+    assert has_audio is False
+
+    # Inactive - Return Blank Tensor
+    aud, has_audio = node.gate(
+        is_active=False,
+        fallback_behavior="Return Blank Tensor",
+        audio=sample_audio,
+        blank_duration=1.5,
+        blank_channels=1,
+        default_sample_rate=24000,
+    )
+    assert aud is not None
+    assert has_audio is False
+    assert aud["sample_rate"] == 24000
+    assert aud["waveform"].shape == (1, 1, 36000)
+    assert np.all(np.array(aud["waveform"]) == 0.0)
 
 
 def test_nullable_constant():

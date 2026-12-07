@@ -5,18 +5,22 @@ from typing import Any, Dict, Tuple
 
 try:
     from .utils import (
+        create_blank_audio,
         create_blank_image_tensor,
         create_blank_mask_tensor,
         is_fallback_asset,
+        load_audio_to_tensor,
         load_image_to_tensor,
         load_video_to_tensor,
         resolve_file_path,
     )
 except (ImportError, ValueError):
     from utils import (
+        create_blank_audio,
         create_blank_image_tensor,
         create_blank_mask_tensor,
         is_fallback_asset,
+        load_audio_to_tensor,
         load_image_to_tensor,
         load_video_to_tensor,
         resolve_file_path,
@@ -250,6 +254,124 @@ class LoadVideoOptional:
         return (None, None, False, 0, safe_fps, 0.0, "")
 
 
+class LoadAudioOptional:
+    """Loads an audio file if provided and valid.
+
+    If the audio file is not provided (empty string), matches a fallback placeholder name
+    (e.g., 'blank_start.wav', 'blank_start.mp3'), or does not exist on disk, this node
+    safely outputs Python None (or a silent AUDIO tensor), preventing workflow execution crashes.
+    """
+
+    @classmethod
+    def INPUT_TYPES(s) -> Dict[str, Any]:
+        return {
+            "required": {
+                "audio_path": ("STRING", {"default": "", "multiline": False}),
+            },
+            "optional": {
+                "fallback_patterns": (
+                    "STRING",
+                    {
+                        "default": "blank_start.wav, blank_start.mp3, none, null, empty, undefined",
+                        "multiline": False,
+                    },
+                ),
+                "missing_behavior": (
+                    ["Return None", "Return Blank Tensor", "Raise Error"],
+                    {"default": "Return None"},
+                ),
+                "start_time": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1}),
+                "max_duration": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1}),
+                "trim_last_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1000.0, "step": 0.1}),
+                "blank_duration": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 600.0, "step": 0.1}),
+                "blank_channels": ("INT", {"default": 2, "min": 1, "max": 8, "step": 1}),
+                "default_sample_rate": ("INT", {"default": 44100, "min": 8000, "max": 192000, "step": 100}),
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO", "BOOLEAN", "INT", "FLOAT", "STRING")
+    RETURN_NAMES = ("AUDIO", "has_audio", "sample_rate", "duration", "resolved_path")
+    FUNCTION = "load"
+    CATEGORY = "optional_loaders"
+
+    def load(
+        self,
+        audio_path: str,
+        fallback_patterns: str = "blank_start.wav, blank_start.mp3, none, null, empty, undefined",
+        missing_behavior: str = "Return None",
+        start_time: float = 0.0,
+        max_duration: float = 0.0,
+        trim_last_seconds: float = 0.0,
+        blank_duration: float = 1.0,
+        blank_channels: int = 2,
+        default_sample_rate: int = 44100,
+    ) -> Tuple[Any, bool, int, float, str]:
+        if is_fallback_asset(audio_path, fallback_patterns):
+            return self._handle_missing(
+                audio_path,
+                missing_behavior,
+                blank_duration,
+                blank_channels,
+                default_sample_rate,
+                reason="Audio path matched fallback pattern or was empty",
+            )
+
+        resolved = resolve_file_path(audio_path, fallback_patterns)
+        if not resolved:
+            return self._handle_missing(
+                audio_path,
+                missing_behavior,
+                blank_duration,
+                blank_channels,
+                default_sample_rate,
+                reason=f"Audio file '{audio_path}' could not be found on disk",
+            )
+
+        try:
+            audio_dict, sample_rate, duration = load_audio_to_tensor(
+                resolved,
+                start_time=start_time,
+                max_duration=max_duration,
+                trim_last_seconds=trim_last_seconds,
+            )
+            return (audio_dict, True, sample_rate, duration, resolved)
+        except Exception as e:
+            if missing_behavior == "Raise Error":
+                raise e
+            return self._handle_missing(
+                audio_path,
+                missing_behavior,
+                blank_duration,
+                blank_channels,
+                default_sample_rate,
+                reason=f"Failed to load audio '{resolved}': {e}",
+            )
+
+    def _handle_missing(
+        self,
+        audio_path: str,
+        behavior: str,
+        duration: float,
+        channels: int,
+        sample_rate: int,
+        reason: str,
+    ) -> Tuple[Any, bool, int, float, str]:
+        if behavior == "Raise Error":
+            raise FileNotFoundError(f"LoadAudioOptional: {reason} (input='{audio_path}')")
+
+        safe_sr = max(int(sample_rate), 1)
+        if behavior == "Return Blank Tensor":
+            blank_audio = create_blank_audio(
+                duration=duration, sample_rate=safe_sr, channels=channels
+            )
+            wf = blank_audio["waveform"]
+            actual_duration = float(wf.shape[-1]) / float(safe_sr)
+            return (blank_audio, False, safe_sr, actual_duration, "")
+
+        # Default: Return None (safe sample rate provided to prevent ZeroDivisionError if connected)
+        return (None, False, safe_sr, 0.0, "")
+
+
 class OptionalDimensionFilter:
     """Filters an incoming IMAGE by dimension threshold.
     
@@ -447,6 +569,55 @@ class OptionalVideoGate:
             return (blank_vid, None, False)
 
         return (None, None, False)
+
+
+class OptionalAudioGate:
+    """Passes AUDIO through if enabled, otherwise returns Python None or silent AUDIO."""
+
+    @classmethod
+    def INPUT_TYPES(s) -> Dict[str, Any]:
+        return {
+            "required": {
+                "is_active": ("BOOLEAN", {"default": True}),
+                "fallback_behavior": (
+                    ["Return None", "Return Blank Tensor"],
+                    {"default": "Return None"},
+                ),
+            },
+            "optional": {
+                "audio": ("AUDIO",),
+                "blank_duration": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 600.0, "step": 0.1}),
+                "blank_channels": ("INT", {"default": 2, "min": 1, "max": 8, "step": 1}),
+                "default_sample_rate": ("INT", {"default": 44100, "min": 8000, "max": 192000, "step": 100}),
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO", "BOOLEAN")
+    RETURN_NAMES = ("AUDIO", "has_audio")
+    FUNCTION = "gate"
+    CATEGORY = "optional_loaders"
+
+    def gate(
+        self,
+        is_active: bool,
+        fallback_behavior: str = "Return None",
+        audio: Any = None,
+        blank_duration: float = 1.0,
+        blank_channels: int = 2,
+        default_sample_rate: int = 44100,
+    ) -> Tuple[Any, bool]:
+        if is_active and audio is not None:
+            return (audio, True)
+
+        if fallback_behavior == "Return Blank Tensor":
+            blank_audio = create_blank_audio(
+                duration=blank_duration,
+                sample_rate=default_sample_rate,
+                channels=blank_channels,
+            )
+            return (blank_audio, False)
+
+        return (None, False)
 
 
 class NullableConstant:

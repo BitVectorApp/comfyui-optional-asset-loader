@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image, ImageOps, ImageSequence
 
 
-DEFAULT_FALLBACK_PATTERNS = "blank_start.png, blank_start.mp4, none, null, empty, undefined, false"
+DEFAULT_FALLBACK_PATTERNS = "blank_start.png, blank_start.mp4, blank_start.wav, blank_start.mp3, none, null, empty, undefined, false"
 
 
 def parse_fallback_patterns(patterns_str: Optional[str]) -> List[str]:
@@ -150,6 +150,21 @@ def create_blank_mask_tensor(width: int = 512, height: int = 512, batch_size: in
     if torch is not None:
         return torch.from_numpy(arr)
     return arr
+
+
+def create_blank_audio(
+    duration: float = 1.0, sample_rate: int = 44100, channels: int = 2
+) -> Dict[str, Any]:
+    """Create a silent ComfyUI AUDIO dictionary {'waveform': [1, C, T], 'sample_rate': sr}."""
+    safe_sr = max(int(sample_rate), 1)
+    safe_channels = max(int(channels), 1)
+    num_samples = max(1, int(round(max(float(duration), 0.0) * safe_sr)))
+    arr = np.zeros((1, safe_channels, num_samples), dtype=np.float32)
+    if torch is not None:
+        waveform = torch.from_numpy(arr)
+    else:
+        waveform = arr
+    return {"waveform": waveform, "sample_rate": safe_sr}
 
 
 def load_image_to_tensor(file_path: str) -> Tuple[Any, Any]:
@@ -375,3 +390,206 @@ def load_video_to_tensor(
         frames_tensor = frames_np
 
     return frames_tensor, audio_dict, len(frames), fps, duration
+
+
+def _normalize_audio_array(arr: np.ndarray) -> np.ndarray:
+    """Normalize integer PCM arrays to float32 in [-1.0, 1.0]."""
+    if arr.dtype == np.uint8:
+        return (arr.astype(np.float32) - 128.0) / 128.0
+    if arr.dtype == np.int8:
+        return arr.astype(np.float32) / 128.0
+    if arr.dtype == np.int16:
+        return arr.astype(np.float32) / 32768.0
+    if arr.dtype == np.int32:
+        return arr.astype(np.float32) / 2147483648.0
+    return arr.astype(np.float32)
+
+
+def _load_audio_with_av(file_path: str) -> Tuple[np.ndarray, int]:
+    """Decode audio using PyAV (av) into float32 [channels, samples] and sample_rate."""
+    import av
+
+    container = av.open(file_path)
+    try:
+        if not container.streams.audio:
+            raise ValueError(f"No audio stream found in '{file_path}'")
+        audio_stream = container.streams.audio[0]
+        sample_rate = int(audio_stream.rate) if audio_stream.rate else 44100
+        resampler = av.AudioResampler(format="fltp")
+
+        def _iter_resampled(result):
+            if result is None:
+                return []
+            if isinstance(result, (list, tuple)):
+                return result
+            return [result]
+
+        audio_frames = []
+        for frame in container.decode(audio=0):
+            for resampled in _iter_resampled(resampler.resample(frame)):
+                if getattr(resampled, "rate", None):
+                    sample_rate = int(resampled.rate)
+                audio_frames.append(resampled.to_ndarray())
+
+        for resampled in _iter_resampled(resampler.resample(None)):
+            audio_frames.append(resampled.to_ndarray())
+    finally:
+        container.close()
+
+    if not audio_frames:
+        raise ValueError(f"No audio frames decoded from '{file_path}'")
+
+    audio_arr = np.concatenate(audio_frames, axis=-1).astype(np.float32)
+    if audio_arr.ndim == 1:
+        audio_arr = audio_arr[np.newaxis, :]
+    return audio_arr, sample_rate
+
+
+def _load_audio_with_torchaudio(file_path: str) -> Tuple[np.ndarray, int]:
+    """Decode audio using torchaudio into float32 [channels, samples] and sample_rate."""
+    import torchaudio
+
+    waveform, sr = torchaudio.load(file_path)
+    if hasattr(waveform, "detach"):
+        audio_arr = waveform.detach().cpu().numpy().astype(np.float32)
+    else:
+        audio_arr = np.asarray(waveform, dtype=np.float32)
+    if audio_arr.ndim == 1:
+        audio_arr = audio_arr[np.newaxis, :]
+    return audio_arr, int(sr)
+
+
+def _load_audio_with_soundfile(file_path: str) -> Tuple[np.ndarray, int]:
+    """Decode audio using soundfile into float32 [channels, samples] and sample_rate."""
+    import soundfile as sf
+
+    data, sr = sf.read(file_path, dtype="float32", always_2d=True)
+    # soundfile returns [samples, channels] -> transpose to [channels, samples]
+    return data.T.copy(), int(sr)
+
+
+def _load_audio_with_scipy(file_path: str) -> Tuple[np.ndarray, int]:
+    """Decode WAV audio using scipy.io.wavfile into float32 [channels, samples] and sample_rate."""
+    from scipy.io import wavfile
+
+    sr, data = wavfile.read(file_path)
+    data_f32 = _normalize_audio_array(data)
+    if data_f32.ndim == 1:
+        audio_arr = data_f32[np.newaxis, :]
+    else:
+        audio_arr = data_f32.T.copy()
+    return audio_arr, int(sr)
+
+
+def _load_audio_with_wave(file_path: str) -> Tuple[np.ndarray, int]:
+    """Decode uncompressed PCM WAV using Python stdlib wave into float32 [channels, samples]."""
+    import wave
+
+    with wave.open(file_path, "rb") as wf:
+        nchannels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = int(wf.getframerate())
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+
+    if sampwidth == 1:
+        data = np.frombuffer(raw, dtype=np.uint8)
+        data_f32 = (data.astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        data = np.frombuffer(raw, dtype="<i2")
+        data_f32 = data.astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((raw_u8.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:4] = raw_u8
+        data_i32 = padded.view("<i4").reshape(-1) >> 8
+        data_f32 = data_i32.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype="<i4")
+        data_f32 = data.astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+    audio_arr = data_f32.reshape(-1, nchannels).T.copy()
+    return audio_arr, sample_rate
+
+
+def load_audio_to_tensor(
+    file_path: str,
+    start_time: float = 0.0,
+    max_duration: float = 0.0,
+    trim_last_seconds: float = 0.0,
+) -> Tuple[Dict[str, Any], int, float]:
+    """Load an audio file into a ComfyUI AUDIO dictionary {'waveform': [1, C, T], 'sample_rate': sr}.
+
+    Returns (audio_dict, sample_rate, duration).
+    Tries PyAV (av), torchaudio, soundfile, scipy.io.wavfile, and stdlib wave in order.
+    """
+    backends = (
+        ("av", _load_audio_with_av),
+        ("torchaudio", _load_audio_with_torchaudio),
+        ("soundfile", _load_audio_with_soundfile),
+        ("scipy", _load_audio_with_scipy),
+        ("wave", _load_audio_with_wave),
+    )
+
+    audio_arr = None
+    sample_rate = 44100
+    errors = []
+
+    for name, loader in backends:
+        try:
+            audio_arr, sample_rate = loader(file_path)
+            break
+        except ImportError:
+            continue
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            continue
+
+    if audio_arr is None:
+        detail = "; ".join(errors) if errors else "no supported audio backend installed"
+        raise RuntimeError(
+            f"Could not load audio '{file_path}'. Ensure av (PyAV), torchaudio, or soundfile is installed for non-WAV formats. Details: {detail}"
+        )
+
+    if audio_arr.ndim == 1:
+        audio_arr = audio_arr[np.newaxis, :]
+
+    if audio_arr.shape[-1] == 0:
+        raise ValueError(f"No audio samples decoded from '{file_path}'")
+
+    sample_rate = max(int(sample_rate), 1)
+
+    # Optional start offset
+    if start_time > 0.0:
+        start_sample = int(round(start_time * sample_rate))
+        if start_sample >= audio_arr.shape[-1]:
+            total_dur = float(audio_arr.shape[-1]) / float(sample_rate)
+            raise ValueError(
+                f"start_time ({start_time}s) exceeds audio duration ({total_dur:.2f}s) for '{file_path}'"
+            )
+        audio_arr = audio_arr[:, start_sample:]
+
+    # Optional max duration cap
+    if max_duration > 0.0:
+        max_samples = max(1, int(round(max_duration * sample_rate)))
+        if audio_arr.shape[-1] > max_samples:
+            audio_arr = audio_arr[:, :max_samples]
+
+    # Optional trim to last X seconds
+    if trim_last_seconds > 0.0:
+        samples_to_keep = max(1, int(round(trim_last_seconds * sample_rate)))
+        if audio_arr.shape[-1] > samples_to_keep:
+            audio_arr = audio_arr[:, -samples_to_keep:]
+
+    duration = float(audio_arr.shape[-1]) / float(sample_rate)
+    audio_batched = np.ascontiguousarray(audio_arr[np.newaxis, :, :], dtype=np.float32)
+
+    if torch is not None:
+        waveform = torch.from_numpy(audio_batched)
+    else:
+        waveform = audio_batched
+
+    audio_dict = {"waveform": waveform, "sample_rate": sample_rate}
+    return audio_dict, sample_rate, duration
